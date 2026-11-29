@@ -1,0 +1,8 @@
+# Configuration for /etc/init.d/ak-sysd
+
+# Extra arguments passed to `ak-sysd agent`.
+#AK_SYSD_OPTS=""
+
+# Log file for the daemon's stdout/stderr.
+#output_log="/var/log/authentik/ak-sysd.log"
+#error_log="/var/log/authentik/ak-sysd.log"

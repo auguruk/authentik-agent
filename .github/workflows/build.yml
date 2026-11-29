@@ -1,0 +1,112 @@
+name: Build and publish apk repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "authentik-platform/**"
+      - "keys/**"
+      - "scripts/**"
+      - "site/**"
+      - ".github/workflows/build.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # Rust >= 1.96 is needed to build; 3.24 is the oldest release that has it.
+  BUILD_IMAGE: alpine:3.24
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build packages
+        env:
+          # Pull requests (e.g. from forks) get no secrets: build with a
+          # throwaway key so the build is still tested, and publish nothing.
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          if [ -z "$APK_SIGNING_KEY" ]; then
+            echo "::warning::APK_SIGNING_KEY not available, signing with a throwaway key"
+            openssl genrsa -out /tmp/throwaway.rsa 4096
+            openssl rsa -in /tmp/throwaway.rsa -pubout -out keys/authentik-agent.rsa.pub
+            export APK_SIGNING_KEY_FILE=/tmp/throwaway.rsa
+            unset APK_SIGNING_KEY
+          fi
+          scripts/build.sh "$BUILD_IMAGE"
+
+      - name: Smoke test on a clean Alpine
+        run: |
+          docker run --rm -v "$PWD/repo:/repo:ro" -v "$PWD/keys:/keys:ro" "$BUILD_IMAGE" sh -euc '
+            cp /keys/authentik-agent.rsa.pub /etc/apk/keys/
+            apk add -q --repository /repo authentik-platform libpam-authentik
+            ak version | head -1
+            ak-sysd --version
+            authentik-pam-config status
+            mkdir -p /run/authentik && chmod 777 /run/authentik
+            (ak-sysd agent >/tmp/sysd.log 2>&1 &) ; sleep 3
+            ak version | grep "System: "
+            ak-sysd troubleshoot facts > /tmp/facts.json
+            grep -q "\"os\"" /tmp/facts.json
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo-${{ matrix.arch }}
+          path: repo/${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: repo-*
+          path: artifacts
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          for d in artifacts/repo-*; do
+            cp -r "$d" "_site/${d#artifacts/repo-}"
+          done
+          cp keys/authentik-agent.rsa.pub _site/
+          cp site/index.html _site/
+          touch _site/.nojekyll
+          find _site -type f | sort
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,3 @@
+#!/bin/sh
+authentik-pam-config enable --auto || true
+exit 0

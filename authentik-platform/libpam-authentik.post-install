@@ -1,0 +1,16 @@
+#!/bin/sh
+# Like Debian's `pam-auth-update --package --enable authentik`.
+authentik-pam-config enable --auto || true
+
+cat >&2 <<-MSG
+	*
+	* pam_authentik.so was added to /etc/pam.d/base-auth and
+	* /etc/pam.d/base-session-noninteractive (login, sshd, su).
+	* Check with: authentik-pam-config status
+	* Undo with:  authentik-pam-config disable
+	*
+	* musl has no NSS: users that log in must exist in /etc/passwd.
+	*
+MSG
+
+exit 0

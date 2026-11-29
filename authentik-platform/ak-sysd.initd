@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# OpenRC equivalent of upstream's ak-sysd.service
+
+name="authentik sysd"
+description="authentik System Agent"
+
+command="/usr/bin/ak-sysd"
+command_args="agent ${AK_SYSD_OPTS}"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-2}"
+respawn_max="${respawn_max:-0}"
+output_log="${output_log:-/var/log/authentik/ak-sysd.log}"
+error_log="${error_log:-/var/log/authentik/ak-sysd.log}"
+
+depend() {
+	need net
+	after firewall
+	before sshd
+	use logger dbus elogind
+}
+
+start_pre() {
+	# Matches RuntimeDirectory=authentik / RuntimeDirectoryMode=0777 upstream:
+	# the per-user agent and the PAM/CLI clients reach sysd through sockets here.
+	checkpath -d -m 0777 -o root:root /run/authentik
+	checkpath -d -m 0755 /var/lib/authentik /var/log/authentik /etc/authentik/domains
+}

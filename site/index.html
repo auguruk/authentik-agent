@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>authentik agent for Alpine Linux</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #1b1b1b; }
+  pre { background: #f3f3f3; padding: .75rem 1rem; overflow-x: auto; border-radius: 6px; }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+  @media (prefers-color-scheme: dark) { body { background: #161616; color: #e8e8e8; } pre { background: #262626; } a { color: #8ab4ff; } }
+</style>
+</head>
+<body>
+<h1>authentik agent for Alpine Linux</h1>
+<p>This is an apk repository with the authentik Agent packages (<code>authentik-cli</code>,
+<code>authentik-agent</code>, <code>authentik-sysd</code>, <code>libpam-authentik</code>) for x86_64 and aarch64.
+Source and full instructions: <a href="https://github.com/auguruk/authentik-agent">github.com/auguruk/authentik-agent</a>.</p>
+<h2>Install (as root)</h2>
+<pre><code>wget -O /etc/apk/keys/authentik-agent.rsa.pub \
+  https://auguruk.github.io/authentik-agent/authentik-agent.rsa.pub
+echo "https://auguruk.github.io/authentik-agent" &gt;&gt; /etc/apk/repositories
+apk update
+apk add authentik-cli authentik-agent authentik-sysd
+apk add libpam-authentik        # optional: SSH and local logins
+rc-update add ak-sysd default &amp;&amp; rc-service ak-sysd start
+ak-sysd domains join &lt;deployment_name&gt; --authentik-url https://authentik.company</code></pre>
+<p>Check the key's SHA-256 against the one in the repository README before you trust it.</p>
+</body>
+</html>

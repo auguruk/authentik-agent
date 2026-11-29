@@ -1,0 +1,12 @@
+#!/bin/sh
+
+# Restart the daemon if it is running so the new binary is used.
+if [ -d /run/openrc ] && rc-service -q ak-sysd status >/dev/null 2>&1; then
+	rc-service -q ak-sysd restart || true
+fi
+
+# Browsers keep the native messaging host running; the extension reconnects
+# and starts the new binary. Matched by path (process names are truncated).
+pkill -f '^/usr/bin/ak-browser-support' 2>/dev/null || true
+
+exit 0

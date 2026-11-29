@@ -1,0 +1,185 @@
+# Contributor: Michael Judd <171841706+auguruk@users.noreply.github.com>
+# Maintainer: Michael Judd <171841706+auguruk@users.noreply.github.com>
+#
+# Alpine packaging of the authentik Platform agent, mirroring the upstream
+# deb/rpm packages (vpkg/linux/*/nfpm.yaml in goauthentik/platform).
+#
+# Differences from the deb/rpm packages, forced by musl + OpenRC:
+#  - systemd units are replaced by OpenRC services (ak-sysd system service,
+#    ak-agent user service for OpenRC >= 0.60).
+#  - osquery cannot be built against musl, so device facts are read from
+#    native sources instead (see 0001-facts-native-fallback-on-musl.patch).
+#  - musl has no NSS, so libnss-authentik is not built. Users must exist
+#    locally (/etc/passwd) for SSH/PAM logins.
+#  - PAM is configured by authentik-pam-config (stand-in for pam-auth-update).
+pkgname=authentik-platform
+pkgver=0.74.0
+_commit=f080cb7e197c93d50f6c5c9dfd01dbc15103eabc
+pkgrel=0
+pkgdesc="authentik Platform agent: CLI, user agent, system agent and PAM module"
+url="https://goauthentik.io"
+# Limited to the architectures upstream ships packages for.
+arch="x86_64 aarch64"
+license="MIT"
+makedepends="
+	cargo
+	cargo-auditable
+	cmake
+	eudev-dev
+	linux-headers
+	linux-pam-dev
+	"
+subpackages="
+	authentik-cli:_cli
+	authentik-cli-bash-completion:_cli_bashcomp:noarch
+	authentik-cli-zsh-completion:_cli_zshcomp:noarch
+	authentik-cli-fish-completion:_cli_fishcomp:noarch
+	authentik-agent:_agent
+	authentik-sysd:_sysd
+	authentik-sysd-openrc:_sysd_openrc:noarch
+	authentik-sysd-bash-completion:_sysd_bashcomp:noarch
+	authentik-sysd-zsh-completion:_sysd_zshcomp:noarch
+	authentik-sysd-fish-completion:_sysd_fishcomp:noarch
+	libpam-authentik:_pam
+	"
+source="$pkgname-$pkgver.tar.gz::https://github.com/goauthentik/platform/archive/refs/tags/v$pkgver.tar.gz
+	0001-facts-native-fallback-on-musl.patch
+	ak-sysd.initd
+	ak-sysd.confd
+	ak-agent.user-initd
+	pam-authentik.example
+	authentik-pam-config
+	"
+install="
+	authentik-sysd.post-install
+	authentik-sysd.post-upgrade
+	authentik-sysd.pre-deinstall
+	libpam-authentik.post-install
+	libpam-authentik.post-upgrade
+	libpam-authentik.pre-deinstall
+	"
+triggers="libpam-authentik.trigger=/usr/lib/pam.d"
+builddir="$srcdir/platform-$pkgver"
+# The upstream test suites need a running sysd/authentik instance.
+options="net !check"
+
+_crates="-p ak-cli -p ak-agent -p ak-sysd -p ak-browser-support -p ak-pam"
+
+prepare() {
+	default_prepare
+	cargo fetch --target="$CTARGET" --locked
+}
+
+build() {
+	export AK_VERSION="$pkgver"
+	export AK_BUILDHASH="$_commit"
+	export AK_TAG="v$pkgver"
+	# upstream .cargo/config.toml points target-dir at cache/_local
+	export CARGO_TARGET_DIR="$builddir/target"
+	cargo auditable build --frozen --release $_crates
+
+	mkdir -p completions
+	local sh
+	for sh in bash zsh fish; do
+		./target/release/ak completion $sh > completions/ak.$sh
+		./target/release/ak-sysd completion $sh > completions/ak-sysd.$sh
+	done
+}
+
+package() {
+	# Meta package: pulls in the same set the upstream docs install.
+	depends="authentik-cli=$pkgver-r$pkgrel authentik-agent=$pkgver-r$pkgrel authentik-sysd=$pkgver-r$pkgrel"
+	mkdir -p "$pkgdir"
+}
+
+_cli() {
+	pkgdesc="authentik CLI"
+	install -Dm755 "$builddir"/target/release/ak "$subpkgdir"/usr/bin/ak
+}
+
+_agent() {
+	pkgdesc="authentik Agent (per-user)"
+	depends="authentik-sysd=$pkgver-r$pkgrel"
+	install -Dm755 "$builddir"/target/release/ak-agent "$subpkgdir"/usr/bin/ak-agent
+	install -Dm644 "$builddir"/vpkg/linux/agent/usr/share/polkit-1/actions/io.goauthentik.platform.policy \
+		"$subpkgdir"/usr/share/polkit-1/actions/io.goauthentik.platform.policy
+	# OpenRC user service (OpenRC >= 0.60): rc-update --user add ak-agent
+	install -Dm755 "$srcdir"/ak-agent.user-initd "$subpkgdir"/etc/user/init.d/ak-agent
+}
+
+_sysd() {
+	pkgdesc="authentik System Agent"
+	depends="sudo"
+	local v="$builddir"/vpkg/linux/sysd
+
+	install -Dm755 "$builddir"/target/release/ak-sysd "$subpkgdir"/usr/bin/ak-sysd
+	install -Dm755 "$builddir"/target/release/ak-browser-support "$subpkgdir"/usr/bin/ak-browser-support
+
+	install -Dm644 "$v"/config.json "$subpkgdir"/etc/authentik/config.json
+	install -dm755 "$subpkgdir"/etc/authentik/domains \
+		"$subpkgdir"/var/lib/authentik \
+		"$subpkgdir"/var/log/authentik
+	install -Dm644 "$v"/etc/ssh/sshd_config.d/authentik-authorized-keys.conf \
+		"$subpkgdir"/etc/ssh/sshd_config.d/authentik-authorized-keys.conf
+
+	# Browser native messaging hosts.
+	install -Dm644 "$v"/browser-host-chrome.json \
+		"$subpkgdir"/etc/chromium/native-messaging-hosts/io.goauthentik.platform.json
+	install -Dm644 "$v"/browser-host-chrome.json \
+		"$subpkgdir"/etc/opt/chrome/native-messaging-hosts/io.goauthentik.platform.json
+	install -Dm644 "$v"/browser-host-chrome.json \
+		"$subpkgdir"/etc/opt/edge/native-messaging-hosts/io.goauthentik.platform.json
+	install -Dm644 "$v"/browser-host-firefox.json \
+		"$subpkgdir"/usr/lib/mozilla/native-messaging-hosts/io.goauthentik.platform.json
+}
+
+_sysd_openrc() {
+	pkgdesc="authentik System Agent (OpenRC init scripts)"
+	depends=""
+	install_if="openrc authentik-sysd=$pkgver-r$pkgrel"
+	install -Dm755 "$srcdir"/ak-sysd.initd "$subpkgdir"/etc/init.d/ak-sysd
+	install -Dm644 "$srcdir"/ak-sysd.confd "$subpkgdir"/etc/conf.d/ak-sysd
+}
+
+_pam() {
+	pkgdesc="PAM module that authenticates users through authentik"
+	depends="authentik-sysd=$pkgver-r$pkgrel linux-pam"
+	install -Dm755 "$builddir"/target/release/libpam_authentik.so \
+		"$subpkgdir"/usr/lib/security/pam_authentik.so
+	install -Dm755 "$srcdir"/authentik-pam-config "$subpkgdir"/usr/sbin/authentik-pam-config
+	install -Dm644 "$srcdir"/pam-authentik.example \
+		"$subpkgdir"/usr/share/doc/libpam-authentik/pam-authentik.example
+}
+
+_completion() {
+	# $1: binary name, $2: shell
+	local bin="$1" sh="$2" parent="$3"
+	pkgdesc="${sh} completion for $bin"
+	depends=""
+	install_if="$parent=$pkgver-r$pkgrel $sh"
+	case "$sh" in
+	bash) install -Dm644 "$builddir"/completions/$bin.bash \
+		"$subpkgdir"/usr/share/bash-completion/completions/$bin ;;
+	zsh) install -Dm644 "$builddir"/completions/$bin.zsh \
+		"$subpkgdir"/usr/share/zsh/site-functions/_$bin ;;
+	fish) install -Dm644 "$builddir"/completions/$bin.fish \
+		"$subpkgdir"/usr/share/fish/vendor_completions.d/$bin.fish ;;
+	esac
+}
+
+_cli_bashcomp() { _completion ak bash authentik-cli; }
+_cli_zshcomp() { _completion ak zsh authentik-cli; }
+_cli_fishcomp() { _completion ak fish authentik-cli; }
+_sysd_bashcomp() { _completion ak-sysd bash authentik-sysd; }
+_sysd_zshcomp() { _completion ak-sysd zsh authentik-sysd; }
+_sysd_fishcomp() { _completion ak-sysd fish authentik-sysd; }
+
+sha512sums="
+6d151d2362b77433fb1fef5dc26bb34e2143e209ac16e5219bf6e7d26108767c86cdc6abe32f0df6e02ddd92b1db37dfc11807c0a3ce870d2b2af4933df011e5  authentik-platform-0.74.0.tar.gz
+4418851f175a491f5cc1795efb5580530d91eb33ff083acabbbf610fe3ec9e91e3d0098a57be42a4b40f7eb258f03b7ec37c6f555dd5808787ad82f83c36bad0  0001-facts-native-fallback-on-musl.patch
+11751a6cb005780d4317dac32735b2859c0d669cc48eff27c90e9c2a5a1a7490f6780926a6af0e8f290f6a7c32f74155baca2b41e3fd3d8a3b9a232f7cf47ea5  ak-sysd.initd
+e3c2fdfaf3d95fb0e3f16a6d9c84d7139354e9995e3c0bebe5d028237090396b32fa2da1ed0ca31f90da8eeee8b0676562fa597379b24d29342cac48ebd3fea5  ak-sysd.confd
+241cd724d4aa393fd840691013f28815df028d286ad857ffe56efc2b93eb71f91bf6a90b1c9d85f4e91f83c112964826e2dd6cf83129dad772305c72a80216e9  ak-agent.user-initd
+f6cc64c90ea78ab03eb27cef25a5cceb0b67bd845c439193f88cdb4ad2f77ed82e827a411a1b902638fed05b8bd3e8d94f93077ebffcd561b98fc75884356cdd  pam-authentik.example
+2940ce2cb9b4a782d3b16f3d3c9258575f4d001dffce0af0be49f8f7825911d06ea7bf1c7cae7a6daf38d8fd657d52e0f471ba5a86b934755fcbbae201453aaf  authentik-pam-config
+"

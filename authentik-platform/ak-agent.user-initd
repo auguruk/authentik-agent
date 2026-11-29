@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# OpenRC user service, equivalent of upstream's systemd user unit ak-agent.service.
+# Needs OpenRC >= 0.60 user services (pam_openrc in the session stack):
+#   rc-update --user add ak-agent default
+#   rc-service --user ak-agent start
+
+name="authentik Agent"
+description="authentik per-user agent"
+
+command="/usr/bin/ak-agent"
+supervisor="supervise-daemon"
+respawn_delay=2
+respawn_max=0
+
+depend() {
+	need net
+}

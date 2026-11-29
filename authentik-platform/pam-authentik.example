@@ -1,0 +1,27 @@
+# libpam-authentik sets this up for you with authentik-pam-config
+# (run `authentik-pam-config status`). This file shows the result, for
+# setting it up by hand after `authentik-pam-config disable`.
+#
+# Alpine's linux-pam ships its stacks in /usr/lib/pam.d. To change one, copy it
+# to /etc/pam.d (which takes precedence) and edit the copy, e.g.:
+#
+#   cp /usr/lib/pam.d/base-auth    /etc/pam.d/base-auth
+#   cp /usr/lib/pam.d/base-session-noninteractive /etc/pam.d/
+#
+# Then add the lines below. The auth line goes directly ABOVE pam_unix.so, the
+# same placement the upstream docs give for non-Debian distributions:
+# "success=1" skips pam_unix.so when authentik accepts the login, and the rest
+# of the stack (pam_nologin, pam_env) still runs.
+#
+# /etc/pam.d/base-auth:
+auth       [success=1 default=ignore]       pam_authentik.so
+auth       required                         pam_unix.so nullok
+#
+# /etc/pam.d/base-session-noninteractive (included by base-session), above pam_unix.so:
+session    [success=ok default=ignore]      pam_authentik.so
+#
+# For SSH logins, install openssh-server-pam and set "UsePAM yes" in
+# /etc/ssh/sshd_config.d/.
+#
+# NOTE: musl has no NSS, so libnss-authentik cannot be used on Alpine. Every
+# user that logs in must already exist in /etc/passwd.

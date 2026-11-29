@@ -1,0 +1,5 @@
+# build cache, cargo registry and the private signing key
+.build/
+# local build output (CI publishes it to GitHub Pages)
+repo/
+packages/

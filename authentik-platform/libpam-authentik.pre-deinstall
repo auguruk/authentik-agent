@@ -1,0 +1,5 @@
+#!/bin/sh
+# Like Debian's `pam-auth-update --package --remove authentik`: never leave a
+# PAM stack pointing at a module that is about to disappear.
+authentik-pam-config disable --auto || true
+exit 0

@@ -1,0 +1,685 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f0da241..734c45a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -551,6 +551,7 @@ dependencies = [
+  "ak-meta",
+  "authentik-client",
+  "eyre",
++ "libc",
+  "osquery",
+  "serde",
+  "serde_json",
+diff --git a/ak-platform-facts/Cargo.toml b/ak-platform-facts/Cargo.toml
+index 4ad638e..737189b 100644
+--- a/ak-platform-facts/Cargo.toml
++++ b/ak-platform-facts/Cargo.toml
+@@ -16,8 +16,17 @@ serde = { workspace = true }
+ serde_json = { workspace = true }
+ tracing = { workspace = true }
+ sysinfo = { workspace = true, features = ["system", "disk", "network"] }
++
++# osquery has no musl support (its build needs the glibc-based osquery-toolchain),
++# so musl targets such as Alpine answer a subset of its queries natively
++# (see query.rs).
++[target.'cfg(not(target_env = "musl"))'.dependencies]
+ osquery = { git = "https://github.com/BeryJu/osquery-rs", version = "=0.2.6" }
+ 
++# The musl fallback reads dm-crypt ciphers over a device-mapper ioctl.
++[target.'cfg(target_env = "musl")'.dependencies]
++libc = { workspace = true }
++
+ [target.'cfg(windows)'.dependencies]
+ wmi = "0.18"
+ winreg = { workspace = true }
+diff --git a/ak-platform-facts/src/disk.rs b/ak-platform-facts/src/disk.rs
+index 6329155..ca78e46 100644
+--- a/ak-platform-facts/src/disk.rs
++++ b/ak-platform-facts/src/disk.rs
+@@ -114,6 +114,15 @@ fn apply_unix_encryption_and_label(disks: &mut [DiskRequest]) -> Result<()> {
+             continue;
+         };
+         // `/dev/mapper/vg-root` is a symlink to the `/dev/dm-N` node osquery reports.
++        // Without udev it is a device node of its own, so resolve it by device number.
++        #[cfg(target_os = "linux")]
++        let key = sysfs_block_name(device).unwrap_or_else(|| {
++            std::fs::canonicalize(device).map_or_else(
++                |_| normalize_device_name(device),
++                |p| normalize_device_name(&p.to_string_lossy()),
++            )
++        });
++        #[cfg(not(target_os = "linux"))]
+         let key = std::fs::canonicalize(device).map_or_else(
+             |_| normalize_device_name(device),
+             |p| normalize_device_name(&p.to_string_lossy()),
+@@ -137,6 +146,22 @@ fn apply_unix_encryption_and_label(disks: &mut [DiskRequest]) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Kernel name (`dm-0`, `sda1`, ...) of a block device node, from its device
++/// number via /sys/dev/block. Works whether or not udev created the node.
++#[cfg(target_os = "linux")]
++pub(crate) fn sysfs_block_name(device: &str) -> Option<String> {
++    use std::os::unix::fs::{FileTypeExt, MetadataExt};
++    let meta = std::fs::metadata(device).ok()?;
++    if !meta.file_type().is_block_device() {
++        return None;
++    }
++    let dev = meta.rdev();
++    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
++    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
++    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
++    Some(normalize_device_name(&link.file_name()?.to_string_lossy()))
++}
++
+ /// osquery inherits encryption only from a udev parent (partition -> disk), not
+ /// through device-mapper stacks, so an LVM volume on LUKS reads as unencrypted.
+ /// Follow sysfs `slaves` to the backing devices: encrypted only if all of them are.
+diff --git a/ak-platform-facts/src/query.rs b/ak-platform-facts/src/query.rs
+index 3700566..5c095b2 100644
+--- a/ak-platform-facts/src/query.rs
++++ b/ak-platform-facts/src/query.rs
+@@ -1,6 +1,8 @@
++#[cfg(not(target_env = "musl"))]
+ use std::sync::OnceLock;
+ 
+ use eyre::Result;
++#[cfg(not(target_env = "musl"))]
+ use osquery::{OsqueryError, OsqueryInstance};
+ use serde::de::DeserializeOwned;
+ 
+@@ -9,8 +11,10 @@ use serde::de::DeserializeOwned;
+ /// *outcome* of that one attempt: `Ok` is reused by every caller, `Err` is
+ /// a permanent, cached failure that every subsequent call short-circuits
+ /// on rather than retrying a `start()` that can only ever error again.
++#[cfg(not(target_env = "musl"))]
+ static INSTANCE: OnceLock<Result<OsqueryInstance, OsqueryError>> = OnceLock::new();
+ 
++#[cfg(not(target_env = "musl"))]
+ fn instance() -> Result<&'static OsqueryInstance> {
+     match INSTANCE.get_or_init(OsqueryInstance::start) {
+         Ok(instance) => Ok(instance),
+@@ -108,11 +112,578 @@ pub(crate) fn query_named<T: DeserializeOwned>(name: &str) -> Result<Vec<T>> {
+         .ok_or_else(|| eyre::eyre!("unknown named query: {name}"))?
+         .sql;
+     tracing::debug!("running osquery query {name:?}: {sql}");
+-    let instance = instance()?;
+-    let result = instance
+-        .query::<T>(sql)
+-        .map_err(|e| eyre::eyre!("osquery query {name:?} failed: {e}"))?;
+-    Ok(result.rows)
++    #[cfg(not(target_env = "musl"))]
++    {
++        let instance = instance()?;
++        let result = instance
++            .query::<T>(sql)
++            .map_err(|e| eyre::eyre!("osquery query {name:?} failed: {e}"))?;
++        Ok(result.rows)
++    }
++    // No embedded osquery engine on musl: answer the queries we can from
++    // native sources, and report the rest as unavailable so `gather` leaves
++    // that section unset.
++    #[cfg(target_env = "musl")]
++    {
++        let _ = sql;
++        let rows = musl::rows(name).ok_or_else(|| {
++            eyre::eyre!("osquery query {name:?} unavailable: osquery is not supported on musl")
++        })?;
++        rows.into_iter()
++            .map(|row| {
++                serde_json::from_value::<T>(serde_json::Value::Object(row))
++                    .map_err(|e| eyre::eyre!("query {name:?}: {e}"))
++            })
++            .collect()
++    }
++}
++
++/// Native stand-ins for the osquery tables, used on musl where osquery can't
++/// be built. Rows follow osquery's convention: every column is a string, and
++/// a missing value is an empty string.
++#[cfg(target_env = "musl")]
++mod musl {
++    use serde_json::{Map, Value};
++    use std::fs;
++
++    type Row = Map<String, Value>;
++
++    fn row(cols: &[(&str, String)]) -> Row {
++        cols.iter()
++            .map(|(k, v)| ((*k).to_string(), Value::String(v.clone())))
++            .collect()
++    }
++
++    fn read_trim(path: &str) -> String {
++        fs::read_to_string(path)
++            .map(|s| s.trim().to_string())
++            .unwrap_or_default()
++    }
++
++    pub(super) fn rows(name: &str) -> Option<Vec<Row>> {
++        match name {
++            "system_info" => Some(vec![system_info()]),
++            "os_version" => Some(vec![os_version()]),
++            "users" => Some(users()),
++            "groups" => Some(groups()),
++            "dns_resolvers" => Some(dns_resolvers()),
++            "mounts" => Some(mounts()),
++            "disk_encryption" => Some(disk_encryption()),
++            "block_devices" => Some(block_devices()),
++            "processes_with_user" => Some(processes_with_user()),
++            "default_gateway" => Some(default_gateway()),
++            _ => None,
++        }
++    }
++
++    fn system_info() -> Row {
++        // DMI values work without sysinfo, so a sysinfo failure only blanks
++        // the CPU and memory columns.
++        let (cpu_brand, cpu_count, memory) = match sysinfo::System::new() {
++            Ok(mut sys) => {
++                sys.refresh_cpu_all();
++                sys.refresh_memory();
++                let cpus = sys.cpus();
++                (
++                    cpus.first()
++                        .map(|c| c.brand().trim().to_string())
++                        .unwrap_or_default(),
++                    cpus.len().to_string(),
++                    sys.total_memory().to_string(),
++                )
++            }
++            Err(_) => Default::default(),
++        };
++        row(&[
++            ("hardware_vendor", read_trim("/sys/class/dmi/id/sys_vendor")),
++            (
++                "hardware_model",
++                read_trim("/sys/class/dmi/id/product_name"),
++            ),
++            // Readable by root only; an empty value falls back to /etc/machine-id.
++            (
++                "hardware_serial",
++                read_trim("/sys/class/dmi/id/product_serial"),
++            ),
++            ("cpu_brand", cpu_brand),
++            ("cpu_logical_cores", cpu_count),
++            ("physical_memory", memory),
++        ])
++    }
++
++    fn os_version() -> Row {
++        let contents = fs::read_to_string("/etc/os-release").unwrap_or_default();
++        let get = |key: &str| {
++            contents
++                .lines()
++                .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
++                .map(|v| v.trim().trim_matches('"').to_string())
++                .unwrap_or_default()
++        };
++        let version = Some(get("VERSION"))
++            .filter(|v| !v.is_empty())
++            .unwrap_or_else(|| get("VERSION_ID"));
++        row(&[("name", get("NAME")), ("version", version)])
++    }
++
++    /// `name:passwd:id:...` databases, skipping comments and NIS `+`/`-` lines.
++    fn colon_file(path: &str) -> Vec<Vec<String>> {
++        fs::read_to_string(path)
++            .unwrap_or_default()
++            .lines()
++            .filter(|l| !l.is_empty() && !l.starts_with(['#', '+', '-']))
++            .map(|l| l.split(':').map(str::to_string).collect::<Vec<_>>())
++            .collect()
++    }
++
++    fn users() -> Vec<Row> {
++        colon_file("/etc/passwd")
++            .into_iter()
++            .filter(|f| f.len() >= 6)
++            .map(|f| {
++                row(&[
++                    ("username", f[0].clone()),
++                    ("uid", f[2].clone()),
++                    ("description", f[4].clone()),
++                    ("directory", f[5].clone()),
++                ])
++            })
++            .collect()
++    }
++
++    fn groups() -> Vec<Row> {
++        colon_file("/etc/group")
++            .into_iter()
++            .filter(|f| f.len() >= 3 && !f[0].starts_with('_'))
++            .map(|f| row(&[("groupname", f[0].clone()), ("gid", f[2].clone())]))
++            .collect()
++    }
++
++    /// Undoes the octal escapes (`\040` for a space, ...) in /proc/mounts.
++    fn unescape_octal(s: &str) -> String {
++        let b = s.as_bytes();
++        let mut out = Vec::with_capacity(b.len());
++        let mut i = 0;
++        while i < b.len() {
++            if b[i] == b'\\' && i + 3 < b.len() {
++                let digits = std::str::from_utf8(&b[i + 1..i + 4]).unwrap_or("");
++                if let Ok(v) = u8::from_str_radix(digits, 8) {
++                    out.push(v);
++                    i += 4;
++                    continue;
++                }
++            }
++            out.push(b[i]);
++            i += 1;
++        }
++        String::from_utf8_lossy(&out).into_owned()
++    }
++
++    fn mounts() -> Vec<Row> {
++        fs::read_to_string("/proc/mounts")
++            .unwrap_or_default()
++            .lines()
++            .filter_map(|l| {
++                let mut f = l.split_whitespace();
++                let (device, path, fs_type) = (f.next()?, f.next()?, f.next()?);
++                Some(row(&[
++                    ("device", unescape_octal(device)),
++                    ("path", unescape_octal(path)),
++                    ("type", fs_type.to_string()),
++                ]))
++            })
++            .collect()
++    }
++
++    /// Every block device, with dm-crypt mappings (dm uuid `CRYPT-...`)
++    /// marked encrypted, as osquery's table does. `type` is the active
++    /// cipher of each crypt target (e.g. `aes-xts-plain64`, or
++    /// `cipher_null-ecb` for a mapping that stores plaintext), read from
++    /// device-mapper like libcryptsetup does. If device-mapper can't be
++    /// queried (not root, no /dev/mapper/control), it falls back to the
++    /// crypt subtype from the uuid (e.g. `luks2`).
++    fn disk_encryption() -> Vec<Row> {
++        let Ok(entries) = fs::read_dir("/sys/class/block") else {
++            return Vec::new();
++        };
++        entries
++            .flatten()
++            .map(|e| {
++                let name = e.file_name().to_string_lossy().into_owned();
++                let uuid = read_trim(&format!("/sys/class/block/{name}/dm/uuid"));
++                let crypt = uuid.strip_prefix("CRYPT-");
++                let kind = match crypt {
++                    None => String::new(),
++                    Some(rest) => {
++                        let dm_name = read_trim(&format!("/sys/class/block/{name}/dm/name"));
++                        let ciphers: Vec<String> = dm::table(&dm_name)
++                            .unwrap_or_default()
++                            .into_iter()
++                            .filter(|(target, _)| target == "crypt")
++                            .map(|(_, cipher)| cipher)
++                            .collect();
++                        if ciphers.is_empty() {
++                            rest.split('-').next().unwrap_or_default().to_lowercase()
++                        } else {
++                            ciphers.join(",")
++                        }
++                    }
++                };
++                row(&[
++                    ("name", format!("/dev/{name}")),
++                    (
++                        "encrypted",
++                        if crypt.is_some() { "1" } else { "0" }.to_string(),
++                    ),
++                    ("type", kind),
++                ])
++            })
++            .collect()
++    }
++
++    /// Filesystem labels: udev's /dev/disk/by-label when it exists, otherwise
++    /// `blkid` (busybox's applet is on every Alpine install, so this also
++    /// covers mdev/mdevd systems without udev).
++    fn block_devices() -> Vec<Row> {
++        let from_udev: Vec<Row> = fs::read_dir("/dev/disk/by-label")
++            .into_iter()
++            .flatten()
++            .flatten()
++            .filter_map(|e| {
++                let target = fs::canonicalize(e.path()).ok()?;
++                let label = e.file_name().to_string_lossy().replace("\\x20", " ");
++                Some(row(&[
++                    ("name", target.to_string_lossy().into_owned()),
++                    ("label", label),
++                ]))
++            })
++            .collect();
++        if !from_udev.is_empty() {
++            return from_udev;
++        }
++        let Ok(out) = std::process::Command::new("blkid")
++            .stdin(std::process::Stdio::null())
++            .stderr(std::process::Stdio::null())
++            .output()
++        else {
++            return Vec::new();
++        };
++        parse_blkid(&String::from_utf8_lossy(&out.stdout))
++            .into_iter()
++            .filter(|(_, label)| !label.is_empty())
++            .map(|(dev, label)| {
++                // blkid names dm devices /dev/mapper/<name>; disk.rs keys by kernel name.
++                let dev = crate::disk::sysfs_block_name(&dev)
++                    .map(|name| format!("/dev/{name}"))
++                    .unwrap_or(dev);
++                row(&[("name", dev), ("label", label)])
++            })
++            .collect()
++    }
++
++    /// Parses `blkid` output (`/dev/sda1: LABEL="boot" UUID="..." TYPE="ext4"`)
++    /// into (device, label) pairs. Values may contain `\"` and `\\` escapes.
++    fn parse_blkid(out: &str) -> Vec<(String, String)> {
++        out.lines()
++            .filter_map(|line| {
++                let (dev, rest) = line.split_once(": ")?;
++                let mut label = String::new();
++                let mut chars = rest.chars().peekable();
++                loop {
++                    while chars.peek() == Some(&' ') {
++                        chars.next();
++                    }
++                    let key: String = chars.by_ref().take_while(|c| *c != '=').collect();
++                    if key.is_empty() || chars.next() != Some('"') {
++                        break;
++                    }
++                    let mut value = String::new();
++                    while let Some(c) = chars.next() {
++                        match c {
++                            '\\' => value.extend(chars.next()),
++                            '"' => break,
++                            c => value.push(c),
++                        }
++                    }
++                    if key == "LABEL" {
++                        label = value;
++                    }
++                }
++                Some((dev.to_string(), label))
++            })
++            .collect()
++    }
++
++    /// Reads a device-mapper table over the DM_TABLE_STATUS ioctl.
++    mod dm {
++        use std::fs::OpenOptions;
++        use std::os::fd::AsRawFd;
++
++        /// `_IOWR(0xfd, DM_TABLE_STATUS_CMD, struct dm_ioctl)`
++        const DM_TABLE_STATUS: u32 = 0xc138_fd0c;
++        const DM_STATUS_TABLE_FLAG: u32 = 1 << 4;
++        const DM_BUFFER_FULL_FLAG: u32 = 1 << 8;
++        /// sizeof(struct dm_ioctl)
++        const HEADER: usize = 312;
++        /// sizeof(struct dm_target_spec)
++        const SPEC: usize = 40;
++        const NAME_OFFSET: usize = 48;
++        const NAME_LEN: usize = 128;
++
++        fn u32_at(buf: &[u8], off: usize) -> Option<u32> {
++            Some(u32::from_ne_bytes(buf.get(off..off + 4)?.try_into().ok()?))
++        }
++
++        fn set_u32(buf: &mut [u8], off: usize, v: u32) {
++            buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
++        }
++
++        /// The table carries the encryption key in hex, so the buffer is
++        /// wiped before it's freed.
++        fn wipe(buf: &mut [u8]) {
++            for b in buf.iter_mut() {
++                // SAFETY: `b` is a valid, exclusive reference into `buf`.
++                unsafe { std::ptr::write_volatile(b, 0) };
++            }
++        }
++
++        /// (target type, first parameter) for each target of the active
++        /// table of mapping `name`. For a crypt target the first parameter is
++        /// the cipher; nothing after it (the key) is copied out.
++        pub(super) fn table(name: &str) -> Option<Vec<(String, String)>> {
++            if name.is_empty() || name.len() >= NAME_LEN {
++                return None;
++            }
++            let control = OpenOptions::new()
++                .read(true)
++                .write(true)
++                .open("/dev/mapper/control")
++                .ok()?;
++            let mut size = 16 * 1024;
++            loop {
++                let mut buf = vec![0u8; size];
++                set_u32(&mut buf, 0, 4); // interface version 4.0.0
++                set_u32(&mut buf, 12, size as u32); // data_size
++                set_u32(&mut buf, 16, HEADER as u32); // data_start
++                set_u32(&mut buf, 28, DM_STATUS_TABLE_FLAG); // flags
++                buf[NAME_OFFSET..NAME_OFFSET + name.len()].copy_from_slice(name.as_bytes());
++                // SAFETY: `buf` is `size` bytes, which is what data_size tells
++                // the kernel it may write, and at least sizeof(struct dm_ioctl).
++                let rc = unsafe {
++                    libc::ioctl(
++                        control.as_raw_fd(),
++                        DM_TABLE_STATUS as libc::Ioctl,
++                        buf.as_mut_ptr(),
++                    )
++                };
++                let full = u32_at(&buf, 28).unwrap_or(0) & DM_BUFFER_FULL_FLAG != 0;
++                let result = (rc == 0 && !full).then(|| parse_table(&buf));
++                wipe(&mut buf);
++                if rc == 0 && full && size < 1024 * 1024 {
++                    size *= 4;
++                    continue;
++                }
++                return result;
++            }
++        }
++
++        /// Walks the dm_target_spec list that follows the dm_ioctl header.
++        pub(super) fn parse_table(buf: &[u8]) -> Vec<(String, String)> {
++            let (Some(start), Some(count)) = (u32_at(buf, 16), u32_at(buf, 20)) else {
++                return Vec::new();
++            };
++            let start = start as usize;
++            let mut targets = Vec::new();
++            let mut next = 0usize;
++            for _ in 0..count {
++                let spec = start + next;
++                let Some(header) = buf.get(spec..spec + SPEC) else {
++                    break;
++                };
++                let kind = cstr(&header[24..SPEC]);
++                let params = buf.get(spec + SPEC..).unwrap_or_default();
++                let params = &params[..params.iter().position(|b| *b == 0).unwrap_or(params.len())];
++                let first = params
++                    .split(|b| *b == b' ')
++                    .find(|t| !t.is_empty())
++                    .unwrap_or_default();
++                targets.push((kind, String::from_utf8_lossy(first).into_owned()));
++                // `next` is relative to the first spec and must move forward.
++                let Some(n) = u32_at(header, 20).map(|n| n as usize) else {
++                    break;
++                };
++                if n <= next {
++                    break;
++                }
++                next = n;
++            }
++            targets
++        }
++
++        fn cstr(b: &[u8]) -> String {
++            let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
++            String::from_utf8_lossy(&b[..end]).into_owned()
++        }
++
++        #[cfg(test)]
++        mod tests {
++            use super::*;
++
++            fn spec(buf: &mut Vec<u8>, kind: &str, params: &str, next: u32) {
++                let mut h = vec![0u8; SPEC];
++                h[20..24].copy_from_slice(&next.to_ne_bytes());
++                h[24..24 + kind.len()].copy_from_slice(kind.as_bytes());
++                buf.extend(h);
++                buf.extend(params.as_bytes());
++                buf.push(0);
++                while !buf.len().is_multiple_of(8) {
++                    buf.push(0);
++                }
++            }
++
++            #[test]
++            fn parses_crypt_and_linear_targets_without_the_key() {
++                let mut buf = vec![0u8; HEADER];
++                buf[16..20].copy_from_slice(&(HEADER as u32).to_ne_bytes());
++                buf[20..24].copy_from_slice(&2u32.to_ne_bytes());
++                let first = "aes-xts-plain64 00112233445566778899aabbccddeeff 0 7:0 0";
++                // first spec occupies SPEC + params + NUL, padded to 8
++                let first_len = (SPEC + first.len() + 1).div_ceil(8) * 8;
++                spec(&mut buf, "crypt", first, first_len as u32);
++                spec(&mut buf, "linear", "7:1 2048", 0);
++                let t = parse_table(&buf);
++                assert_eq!(
++                    t,
++                    vec![
++                        ("crypt".to_string(), "aes-xts-plain64".to_string()),
++                        ("linear".to_string(), "7:1".to_string()),
++                    ]
++                );
++            }
++
++            #[test]
++            fn truncated_buffer_is_not_read_past_its_end() {
++                let mut buf = vec![0u8; HEADER];
++                buf[16..20].copy_from_slice(&(HEADER as u32).to_ne_bytes());
++                buf[20..24].copy_from_slice(&5u32.to_ne_bytes());
++                assert!(parse_table(&buf).is_empty());
++            }
++        }
++    }
++
++    /// IPv4 default routes from /proc/net/route (hex fields, host byte order).
++    fn default_gateway() -> Vec<Row> {
++        fs::read_to_string("/proc/net/route")
++            .unwrap_or_default()
++            .lines()
++            .skip(1)
++            .filter_map(|l| {
++                let f: Vec<&str> = l.split_whitespace().collect();
++                if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" {
++                    return None;
++                }
++                let gw = u32::from_str_radix(f[2], 16).ok()?;
++                if gw == 0 {
++                    return None;
++                }
++                Some(row(&[
++                    (
++                        "gateway",
++                        std::net::Ipv4Addr::from(gw.to_le_bytes()).to_string(),
++                    ),
++                    ("type", "gateway".to_string()),
++                    ("metric", f[6].to_string()),
++                ]))
++            })
++            .collect()
++    }
++
++    fn dns_resolvers() -> Vec<Row> {
++        fs::read_to_string("/etc/resolv.conf")
++            .unwrap_or_default()
++            .lines()
++            .filter_map(|l| {
++                let mut parts = l.split_whitespace();
++                (parts.next() == Some("nameserver")).then(|| parts.next())?
++            })
++            .map(|addr| row(&[("address", addr.to_string())]))
++            .collect()
++    }
++
++    fn processes_with_user() -> Vec<Row> {
++        let names: std::collections::HashMap<String, String> = colon_file("/etc/passwd")
++            .into_iter()
++            .filter(|f| f.len() >= 3)
++            .map(|f| (f[2].clone(), f[0].clone()))
++            .collect();
++        let Ok(entries) = fs::read_dir("/proc") else {
++            return Vec::new();
++        };
++        entries
++            .flatten()
++            .filter_map(|e| {
++                let pid = e.file_name().to_string_lossy().into_owned();
++                if !pid.bytes().all(|b| b.is_ascii_digit()) {
++                    return None;
++                }
++                let dir = e.path();
++                let status = fs::read_to_string(dir.join("status")).ok()?;
++                let uid = status
++                    .lines()
++                    .find_map(|l| l.strip_prefix("Uid:"))
++                    .and_then(|v| v.split_whitespace().next())
++                    .unwrap_or_default()
++                    .to_string();
++                let cmdline = fs::read(dir.join("cmdline"))
++                    .map(|b| {
++                        String::from_utf8_lossy(&b)
++                            .split('\0')
++                            .filter(|a| !a.is_empty())
++                            .collect::<Vec<_>>()
++                            .join(" ")
++                    })
++                    .unwrap_or_default();
++                let path = fs::read_link(dir.join("exe"))
++                    .map(|p| p.to_string_lossy().into_owned())
++                    .unwrap_or_default();
++                Some(row(&[
++                    ("pid", pid),
++                    (
++                        "name",
++                        fs::read_to_string(dir.join("comm"))
++                            .unwrap_or_default()
++                            .trim()
++                            .to_string(),
++                    ),
++                    ("path", path),
++                    ("cmdline", cmdline),
++                    ("username", names.get(&uid).cloned().unwrap_or_default()),
++                ]))
++            })
++            .collect()
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        #[test]
++        fn blkid_labels() {
++            let out = concat!(
++                "/dev/sda1: LABEL=\"boot\" UUID=\"1234\" TYPE=\"vfat\"\n",
++                "/dev/sda2: UUID=\"abcd\" TYPE=\"ext4\"\n",
++                "/dev/sdb1: LABEL=\"my \\\"data\\\" disk\" BLOCK_SIZE=\"4096\" TYPE=\"ext4\"\n",
++            );
++            assert_eq!(
++                parse_blkid(out),
++                vec![
++                    ("/dev/sda1".to_string(), "boot".to_string()),
++                    ("/dev/sda2".to_string(), String::new()),
++                    ("/dev/sdb1".to_string(), "my \"data\" disk".to_string()),
++                ]
++            );
++        }
++    }
+ }
+ 
+ /// osquery's rows are fundamentally `map<string, string>` on the engine

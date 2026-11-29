@@ -1,0 +1,17 @@
+#!/bin/sh
+
+cat >&2 <<-MSG
+	*
+	* To start the authentik System Agent now and at boot:
+	*   rc-update add ak-sysd default
+	*   rc-service ak-sysd start
+	*
+	* Then join this device to authentik:
+	*   ak-sysd domains join <deployment_name> --authentik-url https://authentik.company
+	*
+	* SSH key verification is configured in
+	* /etc/ssh/sshd_config.d/authentik-authorized-keys.conf; restart sshd to apply it.
+	*
+MSG
+
+exit 0
