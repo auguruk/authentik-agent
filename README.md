@@ -141,3 +141,8 @@ copy `repo/` over and run
   Make sure the musl patch still applies, then push to `main`. CI builds,
   smoke-tests, and publishes the result to GitHub Pages.
 * **Packaging-only change:** bump `pkgrel` so machines pick it up with `apk upgrade`.
+* **Releases:** every build that CI publishes from `main` is also tagged and
+  released on GitHub. The first was `v1.0.0`; each later build raises the minor
+  number (`v1.1.0`, `v1.2.0`, ...). The packages keep upstream's version
+  (for example `0.74.0-r1`), which the release notes name. Each release has a
+  `.tar.gz` per architecture with the signed packages and `APKINDEX`.
