@@ -17,6 +17,8 @@ GitHub Actions builds the packages for **x86_64** and **aarch64** on every push 
 `main`. It publishes them as a signed apk repository at
 **https://auguruk.github.io/authentik-agent/**.
 
+Having trouble joining a device? See the **[FAQ](FAQ.md)**.
+
 ## Use it on your machines
 
 You need Alpine 3.15 or newer, running as root. 3.22 or newer is recommended (see

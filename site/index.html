@@ -26,5 +26,6 @@ apk add libpam-authentik        # optional: SSH and local logins
 rc-update add ak-sysd default &amp;&amp; rc-service ak-sysd start
 ak-sysd domains join &lt;deployment_name&gt; --authentik-url https://authentik.company</code></pre>
 <p>Check the key's SHA-256 against the one in the repository README before you trust it.</p>
+<p>If <code>ak-sysd domains join</code> fails, see the <a href="https://github.com/auguruk/authentik-agent/blob/main/FAQ.md">FAQ</a>.</p>
 </body>
 </html>
