@@ -1,5 +1,18 @@
 #!/bin/sh
 
+# ak-sysd identifies the device by its DMI serial, falling back to
+# /etc/machine-id. VMs often have no DMI serial, and Alpine has no systemd to
+# create a machine ID, so create one (reusing D-Bus's ID if there is one).
+# An existing ID is never replaced: authentik would see a new device.
+if [ ! -s /etc/machine-id ]; then
+	if [ -s /var/lib/dbus/machine-id ]; then
+		cat /var/lib/dbus/machine-id > /etc/machine-id
+	else
+		tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
+	fi
+	chmod 0444 /etc/machine-id
+fi
+
 # Restart the daemon if it is running so the new binary is used.
 if [ -d /run/openrc ] && rc-service -q ak-sysd status >/dev/null 2>&1; then
 	rc-service -q ak-sysd restart || true

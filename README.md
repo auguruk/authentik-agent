@@ -53,6 +53,8 @@ ak-sysd domains join <deployment_name> --authentik-url https://authentik.company
 ak version                          # prints "System: <version>" when sysd is running
 ```
 
+If `join` fails, see the [FAQ](FAQ.md).
+
 **4. Optional: CLI and SSH login for a user.** Run these as that user:
 
 ```sh

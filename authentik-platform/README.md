@@ -41,7 +41,9 @@ Alpine versions.
   `/etc/os-release`, `/etc/passwd`, `/etc/group`, `/etc/resolv.conf`,
   `/proc/mounts`, `/proc/net/route`, `/proc/<pid>` and `/sys/class/block`. The
   device serial is DMI `product_serial`, or `/etc/machine-id` when that is empty,
-  the same fallback upstream uses.
+  the same fallback upstream uses. Alpine has no systemd to create
+  `/etc/machine-id`, so the `authentik-sysd` install and upgrade scripts create
+  it when it is missing, reusing `/var/lib/dbus/machine-id` if present.
   * Disk encryption: dm-crypt ciphers are read from device-mapper
     (`DM_TABLE_STATUS`), like libcryptsetup, so a `cipher_null` mapping counts
     as unencrypted, as upstream intends. LVM on LUKS is followed through

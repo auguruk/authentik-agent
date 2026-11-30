@@ -15,7 +15,7 @@
 pkgname=authentik-platform
 pkgver=0.74.0
 _commit=f080cb7e197c93d50f6c5c9dfd01dbc15103eabc
-pkgrel=0
+pkgrel=1
 pkgdesc="authentik Platform agent: CLI, user agent, system agent and PAM module"
 url="https://goauthentik.io"
 # Limited to the architectures upstream ships packages for.
